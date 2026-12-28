@@ -1,10 +1,25 @@
 export * as CodeModeJob from "./job.js"
 
 import { Identifier } from "@opencode/schema/identifier"
-import { Cause, Context, Deferred, Duration, Effect, Exit, Option, type Scope, Semaphore } from "effect"
+import {
+  Cause,
+  Clock,
+  Context,
+  Deferred,
+  Duration,
+  Effect,
+  Exit,
+  Option,
+  Queue,
+  type Scope,
+  Semaphore,
+  Stream,
+} from "effect"
 import { extension } from "mime-types"
+import { Bus } from "../bus.js"
 import { Flag } from "../flag.js"
 import { Job } from "../job.js"
+import { Permission } from "../permission.js"
 import { CodeModeAgents } from "./agents.js"
 import { CodeModeJobRun } from "./job-run.js"
 import { CodeModeRepl } from "./repl.js"
@@ -37,6 +52,65 @@ export const noticeID = (runID: string) => SessionMessage.ID.make(`msg_${runID.r
 
 // How long a call waited before its script moved to the background, as its receipt says it.
 const waited = (timeout: number | undefined) => CodeModeTool.formatTimeout(timeout ?? CodeModeTool.DEFAULT_TIMEOUT_MS)
+
+// Permission.assert removes interrupted requests from pending without publishing Replied, so re-check while paused.
+const PENDING_RECHECK_MS = 1_000
+
+const hasPendingPermission = (
+  permission: Permission.Interface,
+  sessionID: SessionSchema.ID,
+  callID: Tool.CallID,
+  replied?: ReadonlySet<Permission.ID>,
+) =>
+  permission
+    .forSession(sessionID)
+    .pipe(
+      Effect.map((requests) => requests.some((request) => request.source?.id === callID && !replied?.has(request.id))),
+    )
+
+// Counts down `timeoutMs` while no permission prompt for `callID` is pending, pausing whenever one is open.
+const waitUntilTimeout = (
+  permission: Permission.Interface,
+  bus: Bus.Interface,
+  sessionID: SessionSchema.ID,
+  callID: Tool.CallID,
+  timeoutMs: number,
+) =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const wake = yield* Queue.sliding<void>(1)
+      // Permission.reply publishes Replied before deleting from pending, so track replied IDs to resume right away.
+      const replied = new Set<Permission.ID>()
+      yield* bus.subscribe([Permission.Event.Asked, Permission.Event.Replied]).pipe(
+        Stream.runForEach((event) =>
+          Effect.sync(() => {
+            if (event.data.sessionID !== sessionID) return
+            if (event.type === Permission.Event.Asked.type) {
+              if (event.data.source?.id !== callID) return
+              replied.delete(event.data.id)
+              Queue.offerUnsafe(wake, undefined)
+              return
+            }
+            replied.add(event.data.requestID)
+            Queue.offerUnsafe(wake, undefined)
+          }),
+        ),
+        Effect.forkScoped({ startImmediately: true }),
+      )
+      let remaining = timeoutMs
+      while (true) {
+        yield* Queue.clear(wake)
+        if (yield* hasPendingPermission(permission, sessionID, callID, replied)) {
+          yield* Effect.raceFirst(Queue.take(wake), Effect.sleep(Duration.millis(PENDING_RECHECK_MS)))
+          continue
+        }
+        if (remaining <= 0) return
+        const started = yield* Clock.currentTimeMillis
+        yield* Effect.raceFirst(Queue.take(wake), Effect.sleep(Duration.millis(remaining)))
+        remaining -= Math.max(0, (yield* Clock.currentTimeMillis) - started)
+      }
+    }),
+  )
 
 type Execute = (context: Tool.Context) => Effect.Effect<Tool.NormalizedResult, Tool.Error>
 /** The execute call's own `timeout` and `background` inputs, which only exist with `full_codemode`. */
@@ -239,6 +313,8 @@ export const make = Effect.fnUntraced(function* (
   if (Option.isNone(services)) return
   const { flags, output } = services.value
   const repl = Option.getOrUndefined(yield* Effect.serviceOption(CodeModeRepl.Service))
+  const permission = Option.getOrUndefined(yield* Effect.serviceOption(Permission.Service))
+  const bus = Option.getOrUndefined(yield* Effect.serviceOption(Bus.Service))
 
   return Effect.fn("CodeModeJob.execute")(function* (context: Tool.Context, execute: Execute, options?: Options) {
     if (!(yield* flags.enabled("full_codemode"))) return yield* execute(context)
@@ -272,12 +348,16 @@ export const make = Effect.fnUntraced(function* (
             result,
           ),
         })
+        const timeoutMs = options?.timeout ?? CodeModeTool.DEFAULT_TIMEOUT_MS
         const blocked = options?.background
           ? Option.none()
           : yield* restore(
-              jobs
-                .block({ id, sessionID })
-                .pipe(Effect.timeoutOption(Duration.millis(options?.timeout ?? CodeModeTool.DEFAULT_TIMEOUT_MS))),
+              permission && bus
+                ? Effect.raceFirst(
+                    jobs.block({ id, sessionID }).pipe(Effect.map(Option.some)),
+                    waitUntilTimeout(permission, bus, sessionID, context.id, timeoutMs).pipe(Effect.as(Option.none())),
+                  )
+                : jobs.block({ id, sessionID }).pipe(Effect.timeoutOption(Duration.millis(timeoutMs))),
             ).pipe(
               // A saved script's job belongs to the next server; only an unsaved one is cancelled with this step.
               Effect.onInterrupt(() => (CodeModeTool.savedRun(id) ? Effect.void : jobs.cancel(id))),
@@ -308,7 +388,11 @@ export const make = Effect.fnUntraced(function* (
           : Option.isSome(blocked)
             ? `Script ${id} was moved to the background.`
             : `Script ${id} is still running after ${waited(options?.timeout)} and moved to the background.`
-        const text = `${status} You'll be notified when it finishes. Don't poll, sleep, or run it again.`
+        const waiting =
+          permission !== undefined && (yield* hasPendingPermission(permission, sessionID, context.id))
+            ? " It is waiting for user approval on a pending permission prompt; don't cancel it or work around it."
+            : ""
+        const text = `${status} You'll be notified when it finishes. Don't poll, sleep, or run it again.${waiting}`
         return {
           content: [{ type: "text" as const, text }],
           output: { output: text, toolCalls: [], files: [] },
